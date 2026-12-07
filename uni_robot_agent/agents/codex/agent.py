@@ -161,6 +161,7 @@ class CodexAgent(CodexConfig):
             self._mcp_timeout_s,
             mcp_parallel_dispatch=self._mcp_parallel_dispatch,
             web_search=self._web_search,
+            direct_robot_tools=code_policy is None,
         )
         turn_input = prompt.flatten()
         if self._base_prompt == "robot":
@@ -524,6 +525,7 @@ def _sdk_config_overrides(
     *,
     mcp_parallel_dispatch: bool = False,
     web_search: str | None = None,
+    direct_robot_tools: bool = True,
 ) -> list[str]:
     """Return provider-independent Codex runtime configuration."""
     overrides = [
@@ -532,6 +534,9 @@ def _sdk_config_overrides(
         f"mcp_servers.uni_robot_agent.supports_parallel_tool_calls={str(mcp_parallel_dispatch).lower()}",
         f'model_reasoning_effort="{reasoning_effort}"',
     ]
+    if direct_robot_tools:
+        # Direct MCP calls preserve image blocks in the model-facing tool response.
+        overrides.append('mcp_servers.uni_robot_agent.omit_tools_from=["deferred","code_mode"]')
     if web_search is not None:
         overrides.append(f"web_search={json.dumps(web_search)}")
     if mcp_timeout_s is not None:

@@ -86,6 +86,11 @@ The Codex plugin configures SDK options and prompt modes, runs its synchronous
 worker, and translates SDK events and results. Native provider records use
 `codex_responses/`; validated SFT exports use `train.jsonl`.
 
+In `tool_calling`, Codex exposes the harness MCP tools directly to the model.
+Image-producing tools such as `capture_scene` deliver native image blocks
+alongside their text feedback. Code as Policy uses its Python client and local
+image paths for robot observations.
+
 Provider names and registration are documented in [Model providers](providers.md).
 Agent configuration declares `model_protocol`; profile selection and validation
 use the common registry rather than vendor branches in the planner.
