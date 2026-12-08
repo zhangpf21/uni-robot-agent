@@ -9,9 +9,13 @@ from uni_robot_agent.context.prompt import Prompt, PromptContext, register_promp
 def build(context: PromptContext) -> Prompt:
     episode = context.episode
     if context.tool_profile == "readonly":
+        evidence = (
+            "Report the evidence you can verify from the camera and measured state."
+            if episode is None or episode.description.environment.cameras else
+            "Report the measured odometry. This episode has no camera source."
+        )
         system = (
-            "Observe the AS2 with capture_scene and view_env_state. Report the evidence you can verify "
-            "from the camera and measured state. Submit the result with finish."
+            f"Observe the AS2 with capture_scene and view_env_state. {evidence} Submit the result with finish."
         )
         sources = ("integrations/as2/prompt.py",)
     else:

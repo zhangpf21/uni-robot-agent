@@ -1,26 +1,39 @@
-"""Serve one AS2 mock episode through the device environment HTTP protocol."""
+"""Serve one AS2 mock or read-only Unitree episode through the device protocol."""
 
 import argparse
 from contextlib import ExitStack
+from importlib import import_module
 import json
+from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from uni_robot_agent.services.environment.service import EnvironmentService
 
+    from .adapter import AS2Adapter
     from .mock_robot import AS2RobotDriver
+    from .odometry import OdometryConvention
+    from .readonly import ReadOnlyAS2Adapter
 
 
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
-    result.add_argument("--backend", choices=("mock",), default="mock")
+    result.add_argument("--backend", choices=("mock", "unitree"), default="mock")
     result.add_argument("--host", default="127.0.0.1")
     result.add_argument("--port", type=int, default=18795)
     result.add_argument("--run-id", required=True)
     result.add_argument("--robot-id", required=True)
     result.add_argument("--task", required=True)
     result.add_argument("--output-dir", type=Path, required=True)
+    unitree = result.add_argument_group("Read-only Unitree backend")
+    unitree.add_argument("--network-interface", help="Robot-facing Ethernet interface")
+    unitree.add_argument("--dds-domain", type=int, default=0)
+    unitree.add_argument("--odometry-convention", type=Path, help="JSON with firmware-confirmed frame and unit conventions")
+    unitree.add_argument("--sensor-timeout-s", type=float, default=2.0)
+    unitree.add_argument("--max-odom-age-s", type=float, default=1.0)
+    unitree.add_argument("--max-rgb-age-s", type=float, default=1.0)
+    unitree.add_argument("--rgb-source", help="Optional module:factory returning a timestamped RGBSource")
     return result
 
 
@@ -28,23 +41,35 @@ def create_service(
     driver: "AS2RobotDriver", *, run_id: str, robot_id: str, task: str, output_dir: Path,
     physical_hardware: bool = False,
 ) -> "EnvironmentService":
-    """Prepare one episode around an owned driver before accepting HTTP calls."""
+    """Prepare the existing control-capable mock episode."""
+    from .adapter import AS2Adapter
+
+    adapter = AS2Adapter(driver, episode_id=run_id, physical_hardware=physical_hardware)
+    with ExitStack() as cleanup:
+        cleanup.callback(adapter.close)
+        service = _prepare_service(adapter, run_id=run_id, robot_id=robot_id, task=task, output_dir=output_dir)
+        cleanup.pop_all()
+    return service
+
+
+def _prepare_service(
+    adapter: "AS2Adapter | ReadOnlyAS2Adapter", *, run_id: str, robot_id: str, task: str, output_dir: Path,
+) -> "EnvironmentService":
     from uni_robot_agent.artifacts.store import ArtifactStore
     from uni_robot_agent.services.environment.device_contracts import DeviceEpisodeInfo
     from uni_robot_agent.services.environment.service import EnvironmentService
 
-    from .adapter import AS2Adapter
-
+    capabilities = ["published_observations"]
+    if not adapter.description.metadata.get("read_only"):
+        capabilities = ["coordinated_control", "interrupt_device", *capabilities]
     with ExitStack() as cleanup:
-        adapter = AS2Adapter(driver, episode_id=run_id, physical_hardware=physical_hardware)
-        cleanup.callback(adapter.close)
         artifacts = ArtifactStore(output_dir / "artifacts")
         cleanup.callback(artifacts.close)
         info = DeviceEpisodeInfo(
             protocol_version="devices-2", tool_schema_version="devices-2", integration="as2",
             episode_id=run_id, task=task, metadata={"robot_id": robot_id},
             environment=adapter.description,
-            capabilities=["coordinated_control", "interrupt_device", "published_observations"],
+            capabilities=capabilities,
         )
         service = EnvironmentService(adapter, info, artifacts)
         service.initialize()
@@ -52,21 +77,65 @@ def create_service(
     return service
 
 
+def _unitree_service(args: argparse.Namespace, convention: "OdometryConvention", output: Path) -> "EnvironmentService":
+    from .odometry import SportStateSubscriber
+    from .readonly import ReadOnlyAS2Adapter
+
+    with ExitStack() as cleanup:
+        odometry = SportStateSubscriber(args.network_interface, args.dds_domain, stamp_clock=convention.stamp_clock)
+        cleanup.callback(odometry.close)
+        camera = None
+        if args.rgb_source:
+            module, factory = args.rgb_source.split(":")
+            camera = getattr(import_module(module), factory)()
+            cleanup.callback(camera.close)
+        adapter = ReadOnlyAS2Adapter(odometry, convention, episode_id=args.run_id, camera=camera,
+                                     timeout_s=args.sensor_timeout_s, max_odom_age_s=args.max_odom_age_s,
+                                     max_rgb_age_s=args.max_rgb_age_s)
+        service = _prepare_service(adapter, run_id=args.run_id, robot_id=args.robot_id, task=args.task, output_dir=output)
+        cleanup.pop_all()
+    return service
+
+
 def main() -> None:
-    from uni_robot_agent.services.environment.routes import build_router
-    from uni_robot_agent.services.hosting import create_app, serve
-
-    from .mock_robot import MockAS2Driver
-
     cli = parser()
     args = cli.parse_args()
     if not all(value.strip() for value in (args.run_id, args.robot_id, args.task)):
         cli.error("--run-id, --robot-id and --task must not be blank")
+    convention = None
+    if args.backend == "unitree":
+        from .odometry import OdometryConvention
+
+        if not (args.network_interface and args.network_interface.strip() and args.odometry_convention):
+            cli.error("--backend unitree requires --network-interface and --odometry-convention")
+        if args.dds_domain < 0:
+            cli.error("--dds-domain must be nonnegative")
+        for name in ("sensor_timeout_s", "max_odom_age_s", "max_rgb_age_s"):
+            if not isfinite(getattr(args, name)) or getattr(args, name) <= 0:
+                cli.error(f"--{name.replace('_', '-')} must be finite and positive")
+        if args.rgb_source and (args.rgb_source.count(":") != 1 or not all(args.rgb_source.split(":"))):
+            cli.error("--rgb-source must use module:factory syntax")
+        try:
+            convention = OdometryConvention.model_validate_json(args.odometry_convention.expanduser().read_text())
+        except (OSError, ValueError) as error:
+            cli.error(f"Invalid --odometry-convention: {error}")
+
+    from uni_robot_agent.services.environment.routes import build_router
+    from uni_robot_agent.services.hosting import create_app, serve
+
     output = args.output_dir.expanduser().resolve()
     output.mkdir(parents=True, exist_ok=False)
-    (output / "config.json").write_text(json.dumps(vars(args), default=str, indent=2) + "\n", encoding="utf-8")
-    service = create_service(MockAS2Driver(), run_id=args.run_id, robot_id=args.robot_id, task=args.task,
-                             output_dir=output)
+    config = dict(vars(args))
+    if convention is not None:
+        config["resolved_odometry_convention"] = convention.model_dump(mode="json")
+    (output / "config.json").write_text(json.dumps(config, default=str, indent=2) + "\n", encoding="utf-8")
+    if convention is None:
+        from .mock_robot import MockAS2Driver
+
+        service = create_service(MockAS2Driver(), run_id=args.run_id, robot_id=args.robot_id, task=args.task,
+                                 output_dir=output)
+    else:
+        service = _unitree_service(args, convention, output)
     try:
         serve(create_app(build_router(service)), host=args.host, port=args.port)
     finally:

@@ -1,0 +1,224 @@
+# AS2 read-only bring-up on Ubuntu
+
+[简体中文](as2-readonly.zh-CN.md)
+
+The `unitree` AS2 environment backend subscribes to high-level odometry. Run
+the planner with `--tool-profile readonly`. The service rejects primitive and
+device commands, previews and interrupts before reaching the backend. Finish
+and shutdown release the subscriber and any configured camera. The SDK's DDS
+factory is process-global, so run one service per robot/interface and stop the
+process before changing DDS interface or domain. The default `mock` backend
+still supports the original direct navigation and rendered front camera.
+
+## Runtime flow
+
+```text
+AS2 odometry → Unitree SDK2 / DDS → AS2 environment service
+Configured camera → RGB frame   → AS2 environment service
+Codex → capture_scene → AS2 environment service → snapshot → Codex
+```
+
+1. **Start the service.** With `--backend unitree`, the service opens the DDS
+   subscriber on the selected interface. It waits for valid odometry, captures
+   an initial observation and saves it as record `0` before serving requests.
+2. **Receive and normalize odometry.** While the service is open, it keeps the
+   latest valid DDS sample. Reads check its age and convert the position,
+   heading and velocities using the confirmed firmware settings. Duplicate
+   or older source stamps leave the latest sample and its receipt time intact.
+3. **Connect the agent.** Start Codex with `--integration as2`,
+   `--tool-profile readonly` and the service URL. The agent gets the environment
+   description and initial state with the task.
+4. **Capture or review an observation.** `capture_scene` takes and saves a new
+   snapshot using recent odometry and, when configured, a fresh RGB frame.
+   The tool delivers the RGB image to Codex as an image attachment. Without a
+   camera, the snapshot contains state only. A stale reading or frame causes
+   the capture to fail. `view_env_state` reads an existing record. `step=0`
+   selects the initial record and `step=-1` selects the most recent saved record.
+5. **Answer and finish.** Codex reports what it observed and invokes `finish`.
+   The service saves the outcome and closes the DDS subscriber and any camera
+   connection. The read-only backend ends the episode without sending a stop
+   command to the robot.
+
+## Ethernet and SDK
+
+1. Use an AS2 variant and firmware with secondary development enabled. Connect
+   the Ubuntu host's dedicated Ethernet interface to the AS2 RJ45 port marked
+   `[3]`. Set the host's IPv4 address and subnet using the AS2 setup guide and
+   the actual station configuration. Use a free host address. The guide uses
+   `192.168.123.161` as the robot address. Check `ip -br addr` and then run
+   `ping -I "$AS2_IFACE" -c 5 "$AS2_IP"` with both variables set for your station.
+   Confirm that DDS discovery and multicast can pass on that interface.
+   [Unitree AS2 Quick Development](https://support.unitree.com/home/zh/AS2_SDK_Development_Guide/quick_development)
+2. Use a Python 3.11+ virtual environment for the harness. Install the harness
+   and the firmware-compatible Unitree SDK2 Python checkout in that environment.
+   The reviewed SDK revision is `814556d15970dd2ecf1c9984e845ca02ab07e206`.
+   If Cyclone DDS cannot be located during installation, build the native
+   Cyclone DDS release per the SDK README and set `CYCLONEDDS_HOME` before
+   installing. Record the selected SDK commit, Cyclone DDS version and robot
+   firmware in your acceptance notes. [Unitree SDK2 Python installation](https://github.com/unitreerobotics/unitree_sdk2_python/blob/814556d15970dd2ecf1c9984e845ca02ab07e206/README.md)
+
+```bash
+python -m pip install -e .
+python -m pip install -e "$UNITREE_SDK2_PYTHON_DIR"
+```
+
+## Probe DDS without sending motions
+
+Set `AS2_IFACE` and run the probe below from the harness environment. The
+vendor Python example and AS2 high-level documentation identify
+`rt/lf/sportmodestate` as the 20 Hz state topic, carried as
+`unitree_go.msg.dds_.SportModeState_`. Use the deployment's DDS domain if it
+differs from the vendor example's `0`. Check that source stamps advance and
+the readings are finite. If discovery works but state is absent, confirm the
+firmware's telemetry availability with Unitree. [AS2 high-level states](https://support.unitree.com/home/zh/AS2_SDK_Development_Guide/sport_client_interface), [SDK2 Python AS2 subscriber](https://github.com/unitreerobotics/unitree_sdk2_python/blob/814556d15970dd2ecf1c9984e845ca02ab07e206/example/as2/sport/as2_sport_state.py)
+
+```bash
+python - "$AS2_IFACE" <<'PY'
+import sys
+from time import sleep
+from uni_robot_agent.integrations.as2.environment.odometry import SportStateSubscriber
+
+reader = SportStateSubscriber(sys.argv[1], 0, stamp_clock="unsynchronized")
+try:
+    for _ in range(5):
+        print(reader.read(timeout_s=3, max_age_s=1))
+        sleep(0.25)
+finally:
+    reader.close()
+PY
+```
+
+## Confirm the firmware's odometry convention
+
+The AS2 guide identifies `position` as odometry XYZ and `velocity` as XYZ
+velocity. SDK2 IDL also defines `imu_state.rpy`, `yaw_speed`, and
+`stamp.sec`/`stamp.nanosec`. Before publishing normalized state, obtain the
+frame and units for these specific **feedback** fields from Unitree for your
+firmware. The guide's body-frame `Move` argument units describe command
+inputs. [AS2 high-level states](https://support.unitree.com/home/zh/AS2_SDK_Development_Guide/sport_client_interface), [SportModeState IDL](https://github.com/unitreerobotics/unitree_sdk2_python/blob/814556d15970dd2ecf1c9984e845ca02ab07e206/unitree_sdk2py/idl/unitree_go/msg/dds_/_SportModeState_.py)
+
+Create a JSON file with the confirmed fields below. There are no firmware
+defaults for this file. The supported mapping requires raw component 0 to
+be the relevant positive X, and component 1 to be Y with the configured
+sign. Confirm that `rpy[2]` represents heading of the base in the position
+frame up to the configured sign and fixed offset. Field order or mounting
+differences outside that mapping require a conversion change before use.
+
+| JSON field | Deployment value |
+| --- | --- |
+| `position_scale_to_m`, `velocity_scale_to_m_s` | Positive multipliers from the raw distance/speed units to metres and m/s |
+| `velocity_frame` | `"odom"` if expressed in the same axes as position, or `"body"` if expressed in the base axes |
+| `odom_y_sign` | `1` to preserve source odometry Y, `-1` to flip it into the right-handed odom frame |
+| `body_velocity_y_sign` | For `"body"`, `1` for raw left-positive, `-1` for raw right-positive. Omit for `"odom"` |
+| `yaw_unit`, `yaw_sign`, `yaw_offset_rad` | `"rad"` or `"deg"`, `1` or `-1`, and the additive offset after sign conversion. Normalized heading is CCW from odom +X |
+| `yaw_rate_unit`, `yaw_rate_sign` | `"rad/s"` or `"deg/s"`, and `1` or `-1` to produce CCW-positive `yaw_rate` |
+| `stamp_clock` | `"unix"` for a source acquisition clock verified to be aligned with the host Unix clock, or `"unsynchronized"` for a verified advancing source stamp without that alignment |
+
+The service publishes `x/y/yaw` in odom and `vx/vy` along body forward/left.
+For odom-frame velocity it applies the inverse planar heading rotation.
+`measured_at` records host receipt, with the raw source stamp and IMU RPY in
+state metadata. Duplicate or older stamps never renew freshness. A firmware
+clock reset requires a new backend process. Unsynchronized mode can detect
+loss of recent receipt and lack of stamp progress, while buffered samples with
+advancing stamps may still be delayed upstream. Synchronized acquisition time
+enables an end-to-end DDS age check. A stamp ahead of the host clock is rejected
+without advancing the last accepted stamp, so live polling can resume when
+a valid newer sample arrives. Confirm stamp progression and semantics,
+position origin/reset behavior, yaw alignment and velocity frame before
+accepting normalized telemetry. A stationary probe alone cannot establish
+axis direction, rotation sign or moving speed scale.
+
+## Start the episode and check observations
+
+```bash
+python -m uni_robot_agent.integrations.as2.environment.server \
+  --backend unitree --network-interface "$AS2_IFACE" \
+  --odometry-convention "$AS2_ODOMETRY_JSON" \
+  --run-id as2-odom --robot-id "$AS2_ROBOT_ID" --task 'Report measured odometry and its source.' \
+  --output-dir runs/as2-odom-service
+```
+
+The server binds to loopback on port `18795` by default and writes the first
+observation before accepting requests. Use a fresh output directory per episode.
+Defaults are a two-second first-sample/read timeout and one-second age limits.
+Inspect `GET /info` for the declared capabilities and use repeated
+`GET /device-state` requests for live odometry. Verify `state_version` and
+`metadata.odometry.source_stamp` advance. An unavailable live measurement
+returns HTTP 503. After `finish`, `GET /device-state` returns the last
+successfully read odometry with `ended: true` and its original measurement time.
+`GET /records?index=0` and `/snapshots/latest` are archived
+records and retain their original timestamps. With no RGB source the planner's
+`capture_scene` publishes fresh state and `view_env_state` reads archived state.
+
+```bash
+curl -fsS http://127.0.0.1:18795/info | python -m json.tool
+curl -fsS http://127.0.0.1:18795/device-state | python -m json.tool
+curl -fsS 'http://127.0.0.1:18795/records?index=0' | python -m json.tool
+```
+
+## Camera and visual acceptance
+
+Unitree documents a head camera for video and publishes an AS2 multimedia
+chapter with a receive-only H.264 UDP/RTP example and a JPEG snapshot RPC.
+Its AS2-specific C++ JPEG example explicitly uses `go2::VideoClient`; the
+SDK2 Python implementation with that namespace returns a status and image
+bytes. The examples do not establish capture timestamps, caching behavior or
+clock synchronization on this firmware. The reviewed Python RPC client has no
+public close method. Built-in RGB therefore remains pending integration against
+a timestamped, closable source. App video availability is independent of this
+service. [AS2 camera hardware](https://support.unitree.com/home/zh/AS2_SDK_Development_Guide/about_as2), [AS2 multimedia interfaces](https://support.unitree.com/home/zh/AS2_SDK_Development_Guide/Multimedia_Services), [SDK2 Python VideoClient](https://github.com/unitreerobotics/unitree_sdk2_python/blob/814556d15970dd2ecf1c9984e845ca02ab07e206/unitree_sdk2py/go2/video/video_client.py)
+
+With the Unitree-documented GStreamer plugins installed, a separate
+receive-only visual probe can check for the documented stream. Confirm
+the multicast group and port for your firmware. This probe checks video
+availability and orientation. It does not establish when a frame was acquired.
+
+```bash
+timeout --signal=INT 12s gst-launch-1.0 \
+  udpsrc address=230.1.1.1 port=1720 multicast-iface="$AS2_IFACE" \
+  ! 'application/x-rtp,media=video,encoding-name=H264' \
+  ! rtph264depay ! h264parse ! avdec_h264 ! videoconvert ! autovideosink
+```
+
+To run model acceptance, configure a site-provided source by adding
+`--rgb-source "$AS2_RGB_SOURCE"` to the server command. Set the variable to
+the installed Python `module:factory` for the verified source. Its zero-argument
+factory returns an [`RGBSource`](../uni_robot_agent/integrations/as2/environment/readonly.py)
+with a descriptive camera `name`, actual `provenance`, bounded `read(timeout_s=…)`
+and `close()`. Return `RGBSample` with an H×W×3 `uint8` RGB image, synchronized
+acquisition time and first host receipt time, both Unix seconds. An external
+camera requires an external name and provenance. The frame is uncalibrated RGB
+only. The backend rejects missing, malformed, timed-out or stale frames and
+publishes the two timestamps separately. It does not establish sensor pairing
+between an RGB image and nearby odometry.
+
+With the robot stationary, place a conspicuous marker on the **image left**,
+then the **image right**, then remove it. For each case start a new service
+episode with a unique run ID and output directory. Use the same `AS2_RUN_ID`
+for the environment service and its planner invocation. Run the same instruction
+each time and keep the expected result out of the prompt. The planner invocation
+requires an authorized Codex model account and is for later acceptance.
+
+```bash
+uni-robot-agent run --integration as2 --agent codex --model "$AS2_MODEL" \
+  --tool-profile readonly --tool-return-mode immediate --no-sam3 \
+  --env-url http://127.0.0.1:18795 --robot-id "$AS2_ROBOT_ID" \
+  --run-id "$AS2_RUN_ID" --output-dir "runs/$AS2_RUN_ID-planner" \
+  --instruction 'Call capture_scene. Based on the new image, report whether the marker is on image left, image right, or absent. Then finish.'
+```
+
+Expect `left`, `right`, and `absent` in the respective trials. Check the
+attached image and its provenance, acquisition time, and receipt time in the
+snapshot manifest. Save the host server log, `config.json`, `artifacts/`,
+planner `trajectory.jsonl` and `result.json`, and the raw DDS probe output.
+Check that the episode finished with no commands and `task_success: null`.
+The side/absence comparison is human acceptance evidence. Built-in-camera
+source availability, fresh acquisition timing, orientation, shutdown and live
+DDS behavior remain to be tested on the actual hardware.
+
+## Local regression
+
+Run `python -m pytest -q tests/test_as2_readonly.py` in the development
+worktree containing the ignored local test file. It injects shaped DDS messages
+and PNG-derived fixture frames through the existing service, artifact mirror,
+scene tool and MCP image encoder. It requires no SDK, robot, or model API.

@@ -23,7 +23,7 @@ from uni_robot_agent.tools.scene.triangulation import triangulate
 def snapshot_images(client, manifest, cameras=None, *, mirror):
     available = manifest["cameras"]
     selected = list(available) if cameras is None else cameras
-    if not selected or len(set(selected)) != len(selected) or not set(selected) <= set(available):
+    if (cameras is not None and not selected) or len(set(selected)) != len(selected) or not set(selected) <= set(available):
         raise RequestRejected("Requested cameras must be distinct and available in the recorded snapshot")
     return [ImageAttachment(mirror.store.read_bytes(mirror.mirror_ref(available[name]["rgb"])["artifact_id"]),
                             mime_type="image/png", name=name) for name in selected]

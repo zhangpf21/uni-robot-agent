@@ -9,6 +9,8 @@ def validate_episode(session: PreparedEpisodeSession) -> None:
     info = session.episode.description
     if not isinstance(info, DeviceEpisodeInfo) or info.integration != "as2" or info.protocol_version != "devices-2":
         raise ValueError("Expected an AS2 devices-2 environment service")
+    if info.environment.metadata.get("read_only") is True and session.args.tool_profile != "readonly":
+        raise ValueError("This AS2 episode requires --tool-profile readonly")
     robot_id = session.args.robot_id
     if robot_id is not None and info.metadata.get("robot_id") != robot_id:
         raise ValueError("AS2 environment robot_id does not match --robot-id")

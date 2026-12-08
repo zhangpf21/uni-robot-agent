@@ -24,6 +24,12 @@ def tool_policies():
 
 def tool_specs(cameras, *, segmentation_enabled=True, depth_cameras=None, calibrated_cameras=None,
                scene_geometry=False, device_episode=False):
+    if not cameras:
+        return [
+            ToolSpec("view_env_state", "Read a completed state record. step=-1 selects the latest record; step=0 the initial record.",
+                     schema({"step": {"type": "integer", "minimum": -1, "default": -1}}), True),
+            ToolSpec("capture_scene", "Capture and publish current measured state.", schema({}), True),
+        ]
     calibrated_cameras = list(cameras) if calibrated_cameras is None else list(calibrated_cameras)
     depth_cameras = list(cameras) if depth_cameras is None else list(depth_cameras)
     depth_cameras = [name for name in depth_cameras if name in calibrated_cameras]
@@ -130,7 +136,7 @@ class SceneTools(ToolProvider):
                           scene_geometry=self.episode.description.environment.metadata.get("scene_geometry", False),
                           device_episode=self.episode.description.protocol_version in {"devices-1", "devices-2"})
         specs = [spec for spec in specs if spec.name in self.names]
-        if "locate" not in self.names:
+        if cameras and "locate" not in self.names:
             channels = "RGB, depth and calibration" if any(camera.has_depth for camera in cameras) else (
                 "RGB and calibration" if any(camera.has_calibration for camera in cameras) else "RGB")
             specs = [replace(spec, description=(

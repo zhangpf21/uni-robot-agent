@@ -125,6 +125,8 @@ class EnvironmentService:
         applying a command planned against an observation that is already stale.
         The tool layer owns any multi-step loop or stopping policy.
         """
+        self._require_control()
+
         def execute() -> dict:
             current = self.backend.read_state()
             if current.state_version != request.expected_state_version:
@@ -132,6 +134,10 @@ class EnvironmentService:
             return self.primitive.step(request.command)
 
         return self._run(identity, execute)
+
+    def _require_control(self) -> None:
+        if self._info.environment.metadata.get("read_only") is True:
+            raise RequestRejected("This episode is read-only")
 
     def _require_devices(self):
         from .device_contracts import DeviceEpisodeInfo
@@ -144,6 +150,7 @@ class EnvironmentService:
 
     def interrupt(self, request):
         self._require_devices()
+        self._require_control()
         if request.episode_id != self._info.episode_id:
             raise RequestRejected("Interrupt episode mismatch")
         with self._state_lock:
@@ -153,6 +160,7 @@ class EnvironmentService:
 
     def device_preview(self, identity, request):
         self._require_devices()
+        self._require_control()
         with self._motion_lock:
             self._begin(identity)
             try:
@@ -168,6 +176,7 @@ class EnvironmentService:
     def device_step(self, identity, request):
         from .device_contracts import DeviceReply
         self._require_devices()
+        self._require_control()
         with self._motion_lock:
             self._begin(identity)
             try:
@@ -222,6 +231,7 @@ class EnvironmentService:
             return result
 
     def preview(self, identity: RequestIdentity, request: PreviewRequest) -> dict:
+        self._require_control()
         with self._motion_lock:
             self._begin(identity)
             try:
