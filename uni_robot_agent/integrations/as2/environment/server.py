@@ -4,7 +4,7 @@ import argparse
 from contextlib import ExitStack
 from importlib import import_module
 import json
-from math import isfinite
+from math import isfinite, pi
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -26,6 +26,9 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--robot-id", required=True)
     result.add_argument("--task", required=True)
     result.add_argument("--output-dir", type=Path, required=True)
+    mock = result.add_argument_group("Mock backend")
+    mock.add_argument("--continuous-motion", action="store_true", help="Enable bounded forward velocity leases")
+    mock.add_argument("--mock-start-yaw", type=float, help="Set the initial Mock heading in radians")
     unitree = result.add_argument_group("Read-only Unitree backend")
     unitree.add_argument("--network-interface", help="Robot-facing Ethernet interface")
     unitree.add_argument("--dds-domain", type=int, default=0)
@@ -39,12 +42,13 @@ def parser() -> argparse.ArgumentParser:
 
 def create_service(
     driver: "AS2RobotDriver", *, run_id: str, robot_id: str, task: str, output_dir: Path,
-    physical_hardware: bool = False,
+    physical_hardware: bool = False, continuous_motion: bool = False,
 ) -> "EnvironmentService":
     """Prepare the existing control-capable mock episode."""
     from .adapter import AS2Adapter
 
-    adapter = AS2Adapter(driver, episode_id=run_id, physical_hardware=physical_hardware)
+    adapter = AS2Adapter(driver, episode_id=run_id, physical_hardware=physical_hardware,
+                         continuous_motion=continuous_motion)
     with ExitStack() as cleanup:
         cleanup.callback(adapter.close)
         service = _prepare_service(adapter, run_id=run_id, robot_id=robot_id, task=task, output_dir=output_dir)
@@ -56,12 +60,14 @@ def _prepare_service(
     adapter: "AS2Adapter | ReadOnlyAS2Adapter", *, run_id: str, robot_id: str, task: str, output_dir: Path,
 ) -> "EnvironmentService":
     from uni_robot_agent.artifacts.store import ArtifactStore
-    from uni_robot_agent.services.environment.device_contracts import DeviceEpisodeInfo
+    from uni_robot_agent.services.environment.device_contracts import BASE_VELOCITY_LEASE, DeviceEpisodeInfo
     from uni_robot_agent.services.environment.service import EnvironmentService
 
     capabilities = ["published_observations"]
     if not adapter.description.metadata.get("read_only"):
         capabilities = ["coordinated_control", "interrupt_device", *capabilities]
+    if any(BASE_VELOCITY_LEASE in device.capabilities for device in adapter.description.devices):
+        capabilities.append(BASE_VELOCITY_LEASE)
     with ExitStack() as cleanup:
         artifacts = ArtifactStore(output_dir / "artifacts")
         cleanup.callback(artifacts.close)
@@ -102,8 +108,12 @@ def main() -> None:
     args = cli.parse_args()
     if not all(value.strip() for value in (args.run_id, args.robot_id, args.task)):
         cli.error("--run-id, --robot-id and --task must not be blank")
+    if args.mock_start_yaw is not None and not -pi <= args.mock_start_yaw <= pi:
+        cli.error("--mock-start-yaw must be in [-pi, pi] radians")
     convention = None
     if args.backend == "unitree":
+        if args.continuous_motion or args.mock_start_yaw is not None:
+            cli.error("--continuous-motion and --mock-start-yaw require the mock backend")
         from .odometry import OdometryConvention
 
         if not (args.network_interface and args.network_interface.strip() and args.odometry_convention):
@@ -132,8 +142,9 @@ def main() -> None:
     if convention is None:
         from .mock_robot import MockAS2Driver
 
-        service = create_service(MockAS2Driver(), run_id=args.run_id, robot_id=args.robot_id, task=args.task,
-                                 output_dir=output)
+        service = create_service(MockAS2Driver(initial_yaw_rad=args.mock_start_yaw or 0.0), run_id=args.run_id,
+                                 robot_id=args.robot_id, task=args.task, output_dir=output,
+                                 continuous_motion=args.continuous_motion)
     else:
         service = _unitree_service(args, convention, output)
     try:

@@ -10,6 +10,40 @@ factory is process-global, so run one service per robot/interface and stop the
 process before changing DDS interface or domain. The default `mock` backend
 still supports the original direct navigation and rendered front camera.
 
+## Continuous visual search in Mock
+
+Start a Mock service with velocity leases enabled. The initial heading below
+keeps the orange marker out of the first frame.
+
+```bash
+python -m uni_robot_agent.integrations.as2.environment.server \
+  --backend mock --continuous-motion --mock-start-yaw -1 \
+  --run-id as2-continuous --robot-id as2-mock \
+  --task 'Find the ORANGE marker by inspecting fresh frames while moving. Stop when it is visible, then finish.' \
+  --output-dir runs/as2-continuous-service
+```
+
+In another terminal, use a model with image input and tool calling.
+
+```bash
+python -m uni_robot_agent run --integration as2 --agent codex --model "$AS2_MODEL" \
+  --tool-profile continuous --tool-return-mode immediate --no-sam3 \
+  --env-url http://127.0.0.1:18795 --run-id as2-continuous --robot-id as2-mock \
+  --output-dir runs/as2-continuous-planner
+```
+
+`set_base_velocity` starts or updates a forward velocity lease. A turn takes
+effect for `turn_duration_s`, then the base continues straight until the lease
+expires unless renewed. The Mock controller runs independently of service
+requests, so `capture_scene` can render fresh RGB with a matching moving pose.
+The lease is limited to 15 seconds. `stop_base`, `finish`, shutdown and expiry
+stop the base. The lease receipt acknowledges the velocity update.
+
+For acceptance, check the initial frame, a moving frame that shows the target,
+and a successful `stop_base` result with `vx: 0` and `stop_confirmed: true`
+in `trajectory.jsonl`. Use a fresh output directory for each run. This profile
+is available on the Mock backend with `--continuous-motion`.
+
 ## Runtime flow
 
 ```text

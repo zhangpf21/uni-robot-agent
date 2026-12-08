@@ -19,7 +19,8 @@ def build(context: PromptContext) -> Prompt:
         )
         sources = ("integrations/as2/prompt.py",)
     else:
-        source = "prompts/as2/direct.md"
+        mode = "continuous" if context.tool_profile == "continuous" else "direct"
+        source = f"prompts/as2/{mode}.md"
         system = files("uni_robot_agent.resources").joinpath(source).read_text(encoding="utf-8")
         sources = (source,)
     prompt = Prompt(user=context.task or (episode.instruction if episode else ""), system=system, sources=sources)

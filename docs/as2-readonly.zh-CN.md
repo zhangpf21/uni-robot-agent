@@ -10,6 +10,38 @@ SDK 的 DDS 工厂在进程内共享。每台机器人及其网卡使用独立�
 更换 DDS 网卡或域之前先关闭该进程。默认的 `mock` 后端支持原有的直接
 导航和模拟前摄。
 
+## 在 Mock 中连续移动并搜索目标
+
+用下面的命令启动启用了速度租约的 Mock 服务。示例的初始朝向会让橙色目标
+处于第一帧的画面外。
+
+```bash
+python -m uni_robot_agent.integrations.as2.environment.server \
+  --backend mock --continuous-motion --mock-start-yaw -1 \
+  --run-id as2-continuous --robot-id as2-mock \
+  --task 'Find the ORANGE marker by inspecting fresh frames while moving. Stop when it is visible, then finish.' \
+  --output-dir runs/as2-continuous-service
+```
+
+在另一个终端连接 Agent，把 `AS2_MODEL` 设为支持图像输入和工具调用的模型。
+
+```bash
+python -m uni_robot_agent run --integration as2 --agent codex --model "$AS2_MODEL" \
+  --tool-profile continuous --tool-return-mode immediate --no-sam3 \
+  --env-url http://127.0.0.1:18795 --run-id as2-continuous --robot-id as2-mock \
+  --output-dir runs/as2-continuous-planner
+```
+
+`set_base_velocity` 启动或更新限时前进指令。转向持续 `turn_duration_s`，
+然后底盘继续直行，直到租约到期或收到新指令。Mock 控制器独立于服务请求
+运行，因此 `capture_scene` 可以在移动中生成新图，并保存与画面对应的位姿。
+租约最长 15 秒。调用 `stop_base`、调用 `finish`、关闭服务或租约到期都会
+使底盘停下。租约回执确认速度指令已被接受。
+
+验收时对照初始画面、找到目标时的移动帧，以及 `trajectory.jsonl` 中
+`stop_base` 返回的 `vx: 0` 和 `stop_confirmed: true`。每次使用新的输出目录。
+这个配置只在启用了 `--continuous-motion` 的 Mock 后端上可用。
+
 ## 完整运行流程
 
 ```text

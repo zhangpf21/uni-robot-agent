@@ -15,6 +15,9 @@ class AS2Options(IntegrationOptions):
 
 
 NAVIGATION_MODULE = ToolModule("navigation", lambda session: NavigationTools(session.episode), tool_policies())
+CONTINUOUS_NAVIGATION_MODULE = ToolModule(
+    "navigation", lambda session: NavigationTools(session.episode, continuous=True), tool_policies(continuous=True),
+)
 
 
 def add_cli_args(parser: argparse.ArgumentParser) -> None:
@@ -46,6 +49,7 @@ def get_integration_spec() -> IntegrationSpec:
         config_model=AS2Options,
         tool_profiles={
             "direct": (SCENE_MODULE, NAVIGATION_MODULE, EPISODE_MODULE),
+            "continuous": (SCENE_MODULE, CONTINUOUS_NAVIGATION_MODULE, EPISODE_MODULE),
             "readonly": (SCENE_MODULE, EPISODE_MODULE),
         },
         default_tool_profile="direct",

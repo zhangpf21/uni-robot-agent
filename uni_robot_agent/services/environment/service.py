@@ -22,6 +22,7 @@ from uni_robot_agent.services.environment.contracts import (
     RequestRejected,
     StepRequest,
 )
+from uni_robot_agent.services.environment.device_contracts import BASE_VELOCITY_LEASE, BaseVelocityLease
 from uni_robot_agent.services.environment.primitive import PrimitiveExecutor
 from uni_robot_agent.services.environment.snapshots import SnapshotStore
 
@@ -96,8 +97,13 @@ class EnvironmentService:
 
     def latest_snapshot(self) -> dict:
         result = self.snapshots.latest()
+        live_version = (self.backend.read_state().state_version
+                        if BASE_VELOCITY_LEASE in self._info.capabilities else None)
         with self._state_lock:
-            return dict(result, source_current_state_version=self._current_state_version,
+            current = self._current_state_version
+            if live_version is not None:
+                current = max(current, live_version)
+            return dict(result, source_current_state_version=current,
                         publication_error=self._publication_error)
 
     def snapshot(self, snapshot_id: str) -> dict:
@@ -164,14 +170,27 @@ class EnvironmentService:
         with self._motion_lock:
             self._begin(identity)
             try:
-                if self.backend.read_state().state_version != request.expected_state_version:
-                    raise RequestRejected("Preview observation is stale")
+                self._validate_device_request(request, self.backend.read_state().state_version,
+                                              stale_message="Preview observation is stale")
                 result = self.backend.preview_device(request.command)
             except Exception as error:
                 self._fail(identity, error, "not_started")
                 raise
             self._complete(identity, result)
             return result
+
+    def _validate_device_request(
+        self, request, state_version: int, *, stale_message: str = "Stale device proposal; read fresh state",
+    ) -> None:
+        command = request.command
+        if isinstance(command, BaseVelocityLease) and not any(
+            device.name == command.device and BASE_VELOCITY_LEASE in device.capabilities
+            for device in self._info.environment.devices
+        ):
+            raise RequestRejected("The device does not support velocity leases")
+        # The request sequence orders velocity updates while live motion advances the pose version.
+        if request.expected_state_version is not None and request.expected_state_version != state_version:
+            raise RequestRejected(stale_message)
 
     def device_step(self, identity, request):
         from .device_contracts import DeviceReply
@@ -181,8 +200,7 @@ class EnvironmentService:
             self._begin(identity)
             try:
                 before = self.backend.read_state()
-                if before.state_version != request.expected_state_version:
-                    raise RequestRejected("Stale device proposal; read fresh state")
+                self._validate_device_request(request, before.state_version)
                 self.backend.validate_device(request.command)
             except Exception as error:
                 self._fail(identity, error, "not_started")

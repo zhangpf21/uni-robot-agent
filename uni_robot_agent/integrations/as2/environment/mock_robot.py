@@ -44,8 +44,8 @@ LANDMARKS = (
 
 
 class MockAS2Driver:
-    def __init__(self) -> None:
-        self._state = BaseMeasurement()
+    def __init__(self, *, initial_yaw_rad: float = 0.0) -> None:
+        self._state = BaseMeasurement(yaw=math.remainder(initial_yaw_rad, math.tau))
 
     def measured_state(self) -> BaseMeasurement:
         return self._state

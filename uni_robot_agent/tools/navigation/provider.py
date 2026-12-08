@@ -4,6 +4,8 @@ from typing import Any
 
 from uni_robot_agent.execution.scheduler import ToolExecutionPolicy
 from uni_robot_agent.services.environment.device_contracts import (
+    BASE_VELOCITY_LEASE,
+    BaseVelocityLease,
     BodyVelocityTarget,
     CoordinatedControlStep,
     DeviceEpisodeInfo,
@@ -27,10 +29,11 @@ LIMIT_KEYS = (
 )
 
 
-def tool_policies() -> dict[str, ToolExecutionPolicy]:
+def tool_policies(*, continuous: bool = False) -> dict[str, ToolExecutionPolicy]:
+    motion_tool = "set_base_velocity" if continuous else "move_base"
     return {
         "get_base_state": ToolExecutionPolicy(resource_key="episode", concurrency="parallel"),
-        "move_base": ToolExecutionPolicy(resource_key="base", concurrency="exclusive", mutates_world=True),
+        motion_tool: ToolExecutionPolicy(resource_key="base", concurrency="exclusive", mutates_world=True),
         "stop_base": ToolExecutionPolicy(resource_key="episode", concurrency="parallel", mutates_world=True),
     }
 
@@ -38,7 +41,7 @@ def tool_policies() -> dict[str, ToolExecutionPolicy]:
 class NavigationTools(ToolProvider):
     provider_id = "navigation"
 
-    def __init__(self, episode):
+    def __init__(self, episode, *, continuous: bool = False):
         info = episode.description
         if not isinstance(info, DeviceEpisodeInfo) or info.protocol_version != "devices-2":
             raise ValueError("Navigation requires a devices-2 episode")
@@ -47,7 +50,12 @@ class NavigationTools(ToolProvider):
             raise ValueError("Navigation requires one base that supports body-frame velocity")
         self.episode = episode
         self.base = bases[0]
+        self.continuous = continuous
         self.limits = {key: self.base.metadata[key] for key in LIMIT_KEYS if key in self.base.metadata}
+        if continuous:
+            if BASE_VELOCITY_LEASE not in self.base.capabilities:
+                raise ValueError("Continuous navigation requires a base with velocity leases")
+            self.limits["max_velocity_lease_s"] = self.base.metadata["max_velocity_lease_s"]
 
     def get_tools(self) -> list[ToolDef]:
         limits = self.limits
@@ -65,18 +73,40 @@ class NavigationTools(ToolProvider):
             yaw.update(minimum=-limits["max_yaw_rad_s"], maximum=limits["max_yaw_rad_s"])
         if "max_segment_duration_s" in limits:
             duration["maximum"] = limits["max_segment_duration_s"]
+        motion = ToolSpec(
+            "move_base", "Apply one bounded body-frame velocity segment. Inspect the measured pose and "
+            "stop status before planning another movement.",
+            schema({"vx": vx, "vy": vy, "yaw_rate": yaw, "duration_s": duration},
+                   ("vx", "yaw_rate", "duration_s")),
+        )
+        if self.continuous:
+            lease_limits = {
+                "type": "number", "minimum": limits["control_dt_s"], "maximum": limits["max_velocity_lease_s"],
+                "description": "Seconds of forward motion before automatic stop unless renewed.",
+            }
+            motion = ToolSpec(
+                "set_base_velocity",
+                "Start or update a bounded forward-motion lease. The call acknowledges the velocity update "
+                "while the base continues moving. A turn applies only for turn_duration_s, then forward "
+                "motion continues. Use capture_scene for a fresh image and stop_base to stop immediately.",
+                schema({
+                    "vx": {"type": "number", "exclusiveMinimum": 0, "maximum": limits["max_linear_x_m_s"],
+                           "description": "Positive forward velocity in m/s."},
+                    "lease_s": lease_limits,
+                    "yaw_rate": {**yaw, "default": 0.0},
+                    "turn_duration_s": {"type": "number", "minimum": 0, "default": 0.0,
+                                        "description": "Seconds to turn, within the lease duration."},
+                }, ("vx", "lease_s")),
+            )
         specs = [
             ToolSpec("get_base_state", "Read live base odometry, velocity, stop status and motion limits.",
                      schema({}), readonly=True),
-            ToolSpec("move_base", "Apply one bounded body-frame velocity segment. Inspect the measured pose and "
-                     "stop status before planning another movement.",
-                     schema({"vx": vx, "vy": vy, "yaw_rate": yaw, "duration_s": duration},
-                            ("vx", "yaw_rate", "duration_s"))),
+            motion,
             ToolSpec("stop_base", "Send an independent stop that can interrupt a running base command. "
                      "Read the stop confirmation and latest measured pose.", schema({})),
         ]
         return bind_tools(specs, provider_id=self.provider_id,
-                          handlers={name: getattr(self, name) for name in NAMES}, invoke=self.episode.invoke)
+                          handlers={spec.name: getattr(self, spec.name) for spec in specs}, invoke=self.episode.invoke)
 
     def _state_fields(self, state: DeviceState) -> dict[str, Any]:
         return {
@@ -87,6 +117,7 @@ class NavigationTools(ToolProvider):
             "state_version": state.state_version,
             "completed_commands": state.completed_commands,
             "ended": state.ended,
+            **({"measured_at": state.measured_at} if self.continuous else {}),
             "safety_limits": self.limits,
         }
 
@@ -146,4 +177,29 @@ class NavigationTools(ToolProvider):
             success=success,
             error=None if success else "Base stop was not confirmed",
             extra={**self._state_fields(state), "stop_confirmed": stopped, "interrupt": receipt},
+        )
+
+    def set_base_velocity(self, vx: float, lease_s: float, yaw_rate: float = 0.0,
+                          turn_duration_s: float = 0.0) -> ToolOutput:
+        self.episode.require_active()
+        request = DeviceRequest(
+            command=BaseVelocityLease(device=self.base.name, forward_m_s=vx, lease_s=lease_s,
+                                      yaw_rate_rad_s=yaw_rate, turn_duration_s=turn_duration_s),
+            expected_state_version=None,
+        )
+        reply = self.episode.publish(self.episode.env.device_step(request))
+        feedback = reply.feedback
+        accepted = reply.execution_status == "completed" and feedback.get("velocity_lease_accepted") is True
+        return ToolOutput(
+            success=accepted,
+            error=None if accepted else feedback.get("stop_reason", "Velocity lease was not accepted"),
+            extra={**self._state_fields(reply.state_after), "execution_status": reply.execution_status,
+                   "no_execution": feedback.get("no_execution", False), "feedback": feedback,
+                   "snapshot_id": None if reply.snapshot is None else reply.snapshot["snapshot_id"],
+                   "artifact_error": reply.artifact_error},
+            action=ActionOutcome(
+                complete=accepted,
+                executed="some" if accepted else "none" if feedback.get("no_execution") else "unknown",
+                stopped=feedback.get("stop_confirmed"),
+            ),
         )

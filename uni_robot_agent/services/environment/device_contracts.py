@@ -175,15 +175,43 @@ class CoordinatedControlStep(Contract):
         return self
 
 
+BASE_VELOCITY_LEASE = "base_velocity_lease"
+
+
+class BaseVelocityLease(Contract):
+    """Update forward velocity for a bounded lease, with an optional initial turn."""
+
+    kind: Literal["base_velocity_lease"] = BASE_VELOCITY_LEASE
+    device: str = Field(min_length=1)
+    forward_m_s: FiniteFloat = Field(gt=0)
+    lease_s: FiniteFloat = Field(gt=0)
+    yaw_rate_rad_s: FiniteFloat = 0.0
+    turn_duration_s: FiniteFloat = Field(default=0.0, ge=0)
+
+    @model_validator(mode="after")
+    def validate_turn(self):
+        if self.turn_duration_s > self.lease_s:
+            raise ValueError("Turn duration cannot exceed the velocity lease")
+        if bool(self.yaw_rate_rad_s) != bool(self.turn_duration_s):
+            raise ValueError("A turn requires both a nonzero yaw rate and a positive duration")
+        return self
+
+
 DeviceCommand = Annotated[
-    JointSegment | PoseSegment | DeviceOperation | CoordinatedDeviceStep | CoordinatedControlStep,
+    JointSegment | PoseSegment | DeviceOperation | CoordinatedDeviceStep | CoordinatedControlStep | BaseVelocityLease,
     Field(discriminator="kind"),
 ]
 
 
 class DeviceRequest(Contract):
     command: DeviceCommand
-    expected_state_version: int = Field(ge=0, strict=True)
+    expected_state_version: int | None = Field(ge=0, strict=True)
+
+    @model_validator(mode="after")
+    def require_pose_version(self):
+        if self.expected_state_version is None and not isinstance(self.command, BaseVelocityLease):
+            raise ValueError("This device command requires an expected state version")
+        return self
 
 
 class DeviceReply(Contract):
