@@ -184,8 +184,8 @@ differences outside that mapping require a conversion change before use.
 | `odom_y_sign` | `1` to preserve source odometry Y, `-1` to flip it into the right-handed odom frame |
 | `body_velocity_y_sign` | For `"body"`, `1` for raw left-positive, `-1` for raw right-positive. Omit for `"odom"` |
 | `yaw_unit`, `yaw_sign`, `yaw_offset_rad` | `"rad"` or `"deg"`, `1` or `-1`, and the additive offset after sign conversion. Normalized heading is CCW from odom +X |
-| `yaw_rate_unit`, `yaw_rate_sign` | `"rad/s"` or `"deg/s"`, and `1` or `-1` to produce CCW-positive `yaw_rate` |
-| `stamp_clock` | `"unix"` for a source acquisition clock verified to be aligned with the host Unix clock, or `"unsynchronized"` for a verified advancing source stamp without that alignment |
+| `yaw_rate_unit`, `yaw_rate_sign`, `yaw_rate_source` | `"rad/s"` or `"deg/s"`, `1` or `-1` to produce CCW-positive `yaw_rate`, and optional source `"yaw_speed"` (default) or `"imu_gyro_z"` (reads `imu_state.gyroscope[2]` when `SportModeState.yaw_speed` stays zero) |
+| `stamp_clock` | `"unix"` for a source acquisition clock verified to align with the host Unix clock, `"unsynchronized"` for an advancing payload stamp without alignment, or [`"dds_writer"`](#dds-writer-timestamps) when payload `stamp` is always zero |
 
 The service publishes `x/y/yaw` in odom and `vx/vy` along body forward/left.
 For odom-frame velocity it applies the inverse planar heading rotation.
@@ -201,6 +201,19 @@ position origin/reset behavior, yaw alignment and velocity frame before
 accepting normalized telemetry. A stationary probe alone cannot establish
 axis direction, rotation sign or moving speed scale.
 
+### DDS writer timestamps
+
+For firmware that leaves `SportModeState.stamp` at zero, verify that the DDS
+writer timestamps advance steadily and set `stamp_clock` to `"dds_writer"` in
+the odometry configuration. The subscriber uses DDS writer timestamps to reject
+duplicate and older publications, with the host receipt age limit still in
+effect. `/device-state` exposes `dds_writer_timestamp_ns` in the odometry
+metadata and shows `source_stamp` as `null` for a zero payload stamp. The writer
+clock can differ from the host clock and measures publication timing rather than
+synchronized sensor acquisition age, so in `--enable-motion` mode stop
+confirmation relies on two distinct advancing publications received after the
+`StopMove` acknowledgement (the same host-receipt cutoff as `"unsynchronized"`).
+
 ## Start the episode and check observations
 
 ```bash
@@ -215,8 +228,8 @@ The server binds to loopback on port `18795` by default and writes the first
 observation before accepting requests. Use a fresh output directory per episode.
 Defaults are a two-second first-sample/read timeout and one-second age limits.
 Inspect `GET /info` for the declared capabilities and use repeated
-`GET /device-state` requests for live odometry. Verify `state_version` and
-`metadata.odometry.source_stamp` advance. An unavailable live measurement
+`GET /device-state` requests for live odometry. Verify `state_version` and the
+selected timestamp in `metadata.odometry` advance. An unavailable live measurement
 returns HTTP 503. After `finish`, `GET /device-state` returns the last
 successfully read odometry with `ended: true` and its original measurement time.
 `GET /records?index=0` and `/snapshots/latest` are archived
@@ -237,9 +250,9 @@ Its AS2-specific C++ JPEG example explicitly uses `go2::VideoClient`; the
 SDK2 Python implementation with that namespace returns a status and image
 bytes. The examples do not establish capture timestamps, caching behavior or
 clock synchronization on this firmware. The reviewed Python RPC client has no
-public close method. Built-in RGB therefore remains pending integration against
-a timestamped, closable source. App video availability is independent of this
-service. [AS2 camera hardware](https://support.unitree.com/home/zh/AS2_SDK_Development_Guide/about_as2), [AS2 multimedia interfaces](https://support.unitree.com/home/zh/AS2_SDK_Development_Guide/Multimedia_Services), [SDK2 Python VideoClient](https://github.com/unitreerobotics/unitree_sdk2_python/blob/814556d15970dd2ecf1c9984e845ca02ab07e206/unitree_sdk2py/go2/video/video_client.py)
+public close method. Use the built-in JPEG source for diagnostics and a
+timestamped source for visual acceptance. App video availability is independent
+of this service. [AS2 camera hardware](https://support.unitree.com/home/zh/AS2_SDK_Development_Guide/about_as2), [AS2 multimedia interfaces](https://support.unitree.com/home/zh/AS2_SDK_Development_Guide/Multimedia_Services), [SDK2 Python VideoClient](https://github.com/unitreerobotics/unitree_sdk2_python/blob/814556d15970dd2ecf1c9984e845ca02ab07e206/unitree_sdk2py/go2/video/video_client.py)
 
 With the Unitree-documented GStreamer plugins installed, a separate
 receive-only visual probe can check for the documented stream. Confirm
@@ -256,7 +269,7 @@ timeout --signal=INT 12s gst-launch-1.0 \
 To run model acceptance, configure a site-provided source by adding
 `--rgb-source "$AS2_RGB_SOURCE"` to the server command. Set the variable to
 the installed Python `module:factory` for the verified source. Its zero-argument
-factory returns an [`RGBSource`](../uni_robot_agent/integrations/as2/environment/readonly.py)
+factory returns an [`RGBSource`](../uni_robot_agent/integrations/as2/environment/camera.py)
 with a descriptive camera `name`, actual `provenance`, bounded `read(timeout_s=…)`
 and `close()`. Return `RGBSample` with an H×W×3 `uint8` RGB image, synchronized
 acquisition time and first host receipt time, both Unix seconds. An external
@@ -288,6 +301,113 @@ Check that the episode finished with no commands and `task_success: null`.
 The side/absence comparison is human acceptance evidence. Built-in-camera
 source availability, fresh acquisition timing, orientation, shutdown and live
 DDS behavior remain to be tested on the actual hardware.
+
+## Physical bounded direct motion (`--enable-motion`)
+
+`--backend unitree` stays read-only by default. Pass `--enable-motion` to opt
+in to bounded physical `direct` navigation (`move_base`, `stop_base`,
+`get_base_state`, `capture_scene`, `finish`) using the Unitree SDK2 AS2 sport
+RPCs and DDS request and response types.
+
+Safety boundaries and operator preconditions:
+
+- **No automatic posture changes.** Startup and every `move_base` command run a
+  preflight check via the `GetState` RPC and fresh DDS odometry. Startup also
+  requires stationary odometry. The service never sends `BalanceStand()`,
+  `StandUp()`, `StandDown()`, or `Damp()`.
+  Put the AS2 into an allowed walkable FSM (default: FSM `3` / `NORMAL_WALK`;
+  override with `--allowed-fsm-ids`) using the physical controller before
+  starting the service, and keep the physical remote controller ready to take
+  over or E-stop at all times.
+- **Conservative physical clamps.** Defaults are `min_vx = -0.20 m/s`,
+  `max_vx = 0.30 m/s`, `max_vy = 0.20 m/s`, `max_yaw_rate = 0.50 rad/s`, and
+  `max_segment_duration_s = 1.5 s` (configurable via `--min-vx`, `--max-vx`,
+  `--max-vy`, `--max-yaw-rate`, `--max-segment-duration-s`, up to the hard
+  adapter ceilings). Continuous `--continuous-motion` velocity leases remain
+  simulation-only.
+- See [timing, stop confirmation and operator recovery](#physical-timing-stop-confirmation-and-operator-recovery)
+  for the physical execution and receipt contract.
+- Use a timestamped `--rgb-source` for visual navigation. The optional
+  `--video-client` provides [diagnostic JPEG images](#jpeg-timing) and is
+  mutually exclusive with `--rgb-source`. With neither flag, the service
+  runs odometry-only without advertising a camera.
+
+```bash
+python -m uni_robot_agent.integrations.as2.environment.server \
+  --backend unitree --enable-motion --rgb-source "$AS2_RGB_SOURCE" \
+  --network-interface "$AS2_IFACE" \
+  --odometry-convention "$AS2_ODOMETRY_JSON" \
+  --run-id as2-real-direct --robot-id "$AS2_ROBOT_ID" \
+  --task 'Inspect the front camera, make one slow 0.15 m/s forward step for 1.0 s only if the path ahead is clear, verify stop confirmation, then finish.' \
+  --output-dir runs/as2-real-direct-service
+```
+
+```bash
+uni-robot-agent run --integration as2 --agent codex --model "$AS2_MODEL" \
+  --tool-profile direct --tool-return-mode immediate --no-sam3 \
+  --env-url http://127.0.0.1:18795 --robot-id "$AS2_ROBOT_ID" \
+  --run-id as2-real-direct --output-dir runs/as2-real-direct-planner
+```
+
+CPU tests with injected fakes verify protocol receipts, preflight refusal,
+limit clamping, interruption, and failure handling; they are not evidence of
+physical-hardware behavior. Validate on-robot odometry axes, command signs,
+stopping thresholds, and clear workspace before running an autonomous planner.
+
+### Physical timing, stop confirmation and operator recovery
+
+The service targets 20 Hz for `Move`. Each write and reply wait uses the
+remaining segment time, capped by `--rpc-timeout-s` for each reply. On deadline
+or interruption, `StopMove` uses the same DDS writer and can publish while a
+`Move` reply is pending. An interrupt also cancels requests still in preflight.
+`duration_executed_s` records the host motion loop's elapsed time. The receipt
+also records the requested duration and any overrun. A missing movement reply
+reports uncertain execution and leaves the request receipt available for
+inspection. The deadlines govern host commands. Physical deceleration depends
+on firmware, transport, and the robot.
+
+After a successful `StopMove` acknowledgement, the service requires two distinct
+new odometry samples below `0.035 m/s` planar speed and `0.08 rad/s` absolute yaw
+rate within `--stop-timeout-s` (default `2.0 s`). With a synchronized clock it also
+requires a source timestamp after the acknowledgement. There are up to three
+`StopMove` attempts for RPC failures. If the stop is unconfirmed or execution is
+uncertain, the service rejects further motion with operator recovery required.
+An unconfirmed stop allows repeat stop and read-only queries. With usable odometry
+and a live episode, fresh capture also remains available. Even a successful
+repeat stop leaves motion locked. After verifying the robot is stopped and in an
+allowed walkable FSM, an operator must start a fresh motion service.
+
+### Terminal odometry
+
+After `finish`, the physical motion service reports a measured `final_pose`
+only when DDS odometry was received after the final stop request. For a
+synchronized Unix source clock, acquisition must also follow that request.
+If a current measurement is unavailable, `final_pose` is `null`. In this case,
+`final_pose_status` is `stale` when a previous observation exists and
+`unavailable` when there is no odometry history.
+For stale odometry, `last_known_pose` preserves the previous pose and its
+original `measured_at`. The terminal `/device-state` marks the base's
+`odometry_status` as `stale` and sets current pose, velocity and `stopped` to
+`null`. `stop_confirmed` reports the separate result of the stop procedure.
+Shutdown retries leave the published terminal record intact.
+
+### JPEG timing
+
+On `--backend unitree`, `--video-client` requests front JPEG images through
+`VideoClient.GetImageSample()`. The RPC supplies bytes and a status. The
+service records `received_at_unix` after receipt, leaves `rgb_timestamp_unix`
+as `null`, and reports `rgb_freshness: unverified` in the camera metadata of
+both snapshots and scene-tool results. The snapshot's `captured_at` then
+records odometry receipt time. This metadata distinguishes a responsive JPEG
+RPC from an exposure of known age, including when the RPC returns a cached
+image. Closing the source prevents further reads.
+
+For a source with known exposure time, `--max-rgb-age-s` checks that time and
+the camera reports `rgb_freshness: age_checked` at snapshot publication. For a
+diagnostic frame without an exposure timestamp, the age limit applies only to
+host receipt. Use a source with verified exposure timestamps for current
+clearance decisions. Older JPEG records from before this contract may report
+the RPC start time in `rgb_timestamp_unix` and should be read as diagnostics.
 
 ## Local regression
 

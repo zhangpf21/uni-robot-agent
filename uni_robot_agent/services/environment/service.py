@@ -197,22 +197,29 @@ class EnvironmentService:
         self._require_devices()
         self._require_control()
         with self._motion_lock:
-            self._begin(identity)
+            # Register at admission so an interrupt also covers native preflight.
+            with self.interrupts.lock:
+                self._begin(identity)
+                cancellation = self.interrupts.begin(identity, request.command.device)
             try:
-                before = self.backend.read_state()
-                self._validate_device_request(request, before.state_version)
-                self.backend.validate_device(request.command)
-            except Exception as error:
-                self._fail(identity, error, "not_started")
-                raise
-            cancellation = self.interrupts.begin(identity, request.command.device)
-            try:
-                feedback = self.backend.execute_device(request.command, cancellation=cancellation)
-                after = self.backend.read_state()
-            except Exception as error:
-                self._fail(identity, error, "unknown")
-                raise ServiceError("execution_unknown", "Device command needs reconciliation",
-                                   status=500, execution_status="unknown") from error
+                try:
+                    before = self.backend.read_state()
+                    self._validate_device_request(request, before.state_version)
+                    self.backend.validate_device(request.command)
+                    if cancellation.is_set():
+                        raise ServiceError("device_interrupted", "Device request was interrupted before dispatch")
+                except Exception as error:
+                    self._fail(identity, error, "not_started")
+                    raise
+                feedback = None
+                try:
+                    feedback = self.backend.execute_device(request.command, cancellation=cancellation)
+                    after = self.backend.read_state()
+                except Exception as error:
+                    details = None if feedback is None else dict(feedback, state_error=str(error))
+                    self._fail(identity, error, "unknown", details=details)
+                    raise ServiceError("execution_unknown", "Device command needs reconciliation",
+                                       status=500, execution_status="unknown", details=details) from error
             finally:
                 self.interrupts.end()
             status = feedback.get("execution_status", "completed")
@@ -229,7 +236,8 @@ class EnvironmentService:
                 feedback=feedback, snapshot=snapshot, trace=trace, execution_status=status,
                 artifact_error=archive_error or publication_error).model_dump(mode="json")
             if status == "unknown":
-                self._fail(identity, RuntimeError(feedback.get("error", "Unknown device completion")), "unknown")
+                self._fail(identity, RuntimeError(feedback.get("stop_reason") or "Unknown device completion"), "unknown",
+                           details=feedback)
                 raise ServiceError("execution_unknown", "Device completion is unknown", execution_status="unknown", details=feedback)
             self._complete(identity, result)
             return result
@@ -419,10 +427,11 @@ class EnvironmentService:
         with self._state_lock:
             self._requests[identity.request_id].update(status="completed", result=result)
 
-    def _fail(self, identity: RequestIdentity, error: Exception, status: str) -> None:
+    def _fail(self, identity: RequestIdentity, error: Exception, status: str, *, details: dict | None = None) -> None:
         with self._state_lock:
-            self._requests[identity.request_id].update(
-                status="failed", error=str(error), execution_status=status,
-            )
+            receipt = self._requests[identity.request_id]
+            receipt.update(status="failed", error=str(error), execution_status=status)
+            if details is not None:
+                receipt["details"] = details
             if status == "unknown":
                 self._lifecycle = "failed"

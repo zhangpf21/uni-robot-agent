@@ -44,7 +44,7 @@ def snapshot_metadata(manifest, cameras, *, mirror):
             **({"calibration": {key: value for key, value in manifest["cameras"][name]["calibration"].items()
                                 if key in ("status", "source", "reason", "pixel_coordinates")
                                 or (manifest["state"].get("kind") == "devices" and key in (
-                                    "rgb_timestamp_unix", "depth_timestamp_unix", "received_at_unix",
+                                    "rgb_timestamp_unix", "depth_timestamp_unix", "received_at_unix", "rgb_freshness",
                                     "synchronized", "calibration_id", "max_pair_skew_s", "distortion_model"))}}
                if manifest["cameras"][name].get("calibration") else {}),
         } for name in cameras},

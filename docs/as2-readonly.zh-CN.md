@@ -170,8 +170,8 @@ SDK2 消息定义还包含 `imu_state.rpy`、`yaw_speed` 和
 | `odom_y_sign` | 保持源里程计的 Y 方向填 `1`，需要翻转 Y 轴以符合右手里程计坐标系时填 `-1`。 |
 | `body_velocity_y_sign` | 仅在 `velocity_frame` 为 `"body"` 时填写。原始速度向左为正填 `1`，向右为正填 `-1`。 |
 | `yaw_unit`、`yaw_sign`、`yaw_offset_rad` | 分别填写 `"rad"` 或 `"deg"`、`1` 或 `-1`，以及符号转换后加上的固定偏移（弧度）。转换后的航向以里程计正 X 轴为零，逆时针为正。 |
-| `yaw_rate_unit`、`yaw_rate_sign` | 分别填写 `"rad/s"` 或 `"deg/s"`、`1` 或 `-1`，使转换后的 `yaw_rate` 以逆时针为正。 |
-| `stamp_clock` | 源采集时钟与主机 Unix 时钟确认对齐时填 `"unix"`。源时间戳确认递增但两者未同步时填 `"unsynchronized"`。 |
+| `yaw_rate_unit`、`yaw_rate_sign`、`yaw_rate_source` | 分别填写 `"rad/s"` 或 `"deg/s"`、`1` 或 `-1`，使转换后的 `yaw_rate` 以逆时针为正；可选字段 `yaw_rate_source` 默认 `"yaw_speed"`，若固件 `yaw_speed` 恒为 0，可设为 `"imu_gyro_z"` 读取 `imu_state.gyroscope[2]`。 |
+| `stamp_clock` | 源采集时钟与主机 Unix 时钟确认对齐时填 `"unix"`；源时间戳递增但未同步时填 `"unsynchronized"`；若固件报文 `stamp` 恒为 0 且 DDS 发布时戳稳定递增，可填 `"dds_writer"`（只读与 `--enable-motion` 均按主机接收时间做新鲜度与停稳校验）。 |
 
 服务按里程计坐标系发布 `x/y/yaw`，按机身向前、向左的方向发布 `vx/vy`。
 原始速度在里程计坐标系下表达时，服务按航向进行逆向平面旋转。`measured_at`
@@ -185,6 +185,7 @@ SDK2 消息定义还包含 `imu_state.rpy`、`yaw_speed` 和
 源时间戳的递增情况和含义，以及位置原点与重置行为、航向对齐和速度坐标系。
 静止探测只能验证通信和部分数值表现，
 测定轴向、转动正负号和运动速度比例需要另外核实。
+[DDS writer timestamps](as2-readonly.md#dds-writer-timestamps)
 
 ## 启动服务并检查观测
 
@@ -200,7 +201,7 @@ python -m uni_robot_agent.integrations.as2.environment.server \
 新的输出目录。默认的首次采样和读取超时是两秒，数据有效期是一秒。
 
 通过 `GET /info` 查服务声明的能力，重复请求 `GET /device-state` 读最新的
-里程计。检查 `state_version` 和 `metadata.odometry.source_stamp` 是否递增。
+里程计。检查 `state_version` 和 `metadata.odometry` 中当前配置使用的时间戳是否递增。
 当前读数不可用时会返回 HTTP 503。调用 `finish` 后，`GET /device-state`
 返回最后一次成功读取的里程计，标记为 `ended: true`，并保留原始测量时间。
 `GET /records?index=0` 返回初始记录，
@@ -219,11 +220,11 @@ curl -fsS 'http://127.0.0.1:18795/records?index=0' | python -m json.tool
 视频流的示例和 JPEG 单帧 RPC。AS2 的 C++ JPEG 示例使用 `go2::VideoClient`，
 同命名空间下的 SDK2 Python 实现返回状态码和图像字节。这些示例尚未明确对应
 固件的采集时间戳、缓存行为和时钟对齐方式。已核对的 Python RPC 客户端也尚未
-提供公开的关闭方法。因此，原装前摄仍需接入能报告采集时间并可关闭连接的
-图像源。App 图传是单独的一条链路。
+提供公开的关闭方法。App 图传是单独的一条链路。
 [AS2 相机硬件](https://support.unitree.com/home/zh/AS2_SDK_Development_Guide/about_as2) ·
 [AS2 多媒体接口](https://support.unitree.com/home/zh/AS2_SDK_Development_Guide/Multimedia_Services) ·
-[SDK2 Python VideoClient](https://github.com/unitreerobotics/unitree_sdk2_python/blob/814556d15970dd2ecf1c9984e845ca02ab07e206/unitree_sdk2py/go2/video/video_client.py)
+[SDK2 Python VideoClient](https://github.com/unitreerobotics/unitree_sdk2_python/blob/814556d15970dd2ecf1c9984e845ca02ab07e206/unitree_sdk2py/go2/video/video_client.py) ·
+[JPEG timing and diagnostics](as2-readonly.md#jpeg-timing)
 
 安装宇树文档列出的 GStreamer 插件后，可以用下方命令单独探测视频流。
 先核对实机固件使用的组播地址和端口。这一步用来确认能收到视频、画面方向正确。
@@ -238,7 +239,7 @@ timeout --signal=INT 12s gst-launch-1.0 \
 
 做模型验收时，在服务命令里加上 `--rgb-source "$AS2_RGB_SOURCE"`。把变量设为
 已验证图像源的 Python `module:factory`。这个工厂函数无需传参，返回一个
-[`RGBSource`](../uni_robot_agent/integrations/as2/environment/readonly.py)，提供清晰的
+[`RGBSource`](../uni_robot_agent/integrations/as2/environment/camera.py)，提供清晰的
 相机 `name`、实际来源 `provenance`、有超时限制的 `read(timeout_s=…)` 和
 `close()`。返回的 `RGBSample` 包含形状为 H×W×3、类型为 `uint8` 的 RGB 图像，
 以及已对齐的采集时间和主机首次收到帧的时间，二者均用 Unix 秒表示。
@@ -266,6 +267,50 @@ uni-robot-agent run --integration as2 --agent codex --model "$AS2_MODEL" \
 探测输出。检查会话结束时执行命令数为零，且 `task_success: null`。由人工
 对照画面验证位置或缺失判断。原装前摄能否取帧、画面时效、方向、连接关闭
 以及实际 DDS 表现，仍需在实机上验证。
+
+## 实机有界分段运动控制（`--enable-motion`）
+
+`--backend unitree` 默认仍保持只读。显式传入 `--enable-motion` 后，服务才
+通过宇树 SDK2 的 `unitree_sdk2py.as2.sport.sport_client.SportClient` 开放
+实机有界 `direct` 控制（`move_base`、`stop_base`、`get_base_state`、
+`capture_scene`、`finish`）。
+
+安全边界与上机前提：
+
+- **绝不自动切换姿态。** 服务启动时及每次 `move_base` 执行前，都会检查新鲜
+  DDS 里程计并调用 `SportClient.GetState()` 做 FSM 预检。程序不会自动调用
+  `BalanceStand()`、`StandUp()`、`StandDown()` 或 `Damp()`。请先由人工通过
+  遥控器让 AS2 进入可步行的 FSM（默认仅允许 `3` / `NORMAL_WALK`，可通过
+  `--allowed-fsm-ids` 调整），并全程手持实体遥控器随时准备接管或急停。
+- **保守的实机限幅。** 实机默认限幅为 `min_vx = -0.20 m/s`、
+  `max_vx = 0.30 m/s`、`max_vy = 0.20 m/s`、`max_yaw_rate = 0.50 rad/s`、
+  `max_segment_duration_s = 1.5 s`（可通过 `--min-vx`、`--max-vx`、`--max-vy`、
+  `--max-yaw-rate`、`--max-segment-duration-s` 在硬上限内收紧或调整）。
+  连续速度租约 `--continuous-motion` 仍仅限仿真后端。
+- [Physical timing, stop confirmation and operator recovery](as2-readonly.md#physical-timing-stop-confirmation-and-operator-recovery)
+- [Terminal odometry and last known pose](as2-readonly.md#terminal-odometry)
+- [Built-in JPEG diagnostics and timestamped sources for visual navigation](as2-readonly.md#jpeg-timing)
+
+```bash
+python -m uni_robot_agent.integrations.as2.environment.server \
+  --backend unitree --enable-motion --rgb-source "$AS2_RGB_SOURCE" \
+  --network-interface "$AS2_IFACE" \
+  --odometry-convention "$AS2_ODOMETRY_JSON" \
+  --run-id as2-real-direct --robot-id "$AS2_ROBOT_ID" \
+  --task 'Inspect the front camera, make one slow 0.15 m/s forward step for 1.0 s only if the path ahead is clear, verify stop confirmation, then finish.' \
+  --output-dir runs/as2-real-direct-service
+```
+
+```bash
+uni-robot-agent run --integration as2 --agent codex --model "$AS2_MODEL" \
+  --tool-profile direct --tool-return-mode immediate --no-sam3 \
+  --env-url http://127.0.0.1:18795 --robot-id "$AS2_ROBOT_ID" \
+  --run-id as2-real-direct --output-dir runs/as2-real-direct-planner
+```
+
+基于注入假对象的 CPU 回归测试只能验证协议回执、FSM 预检拒绝、限幅、中断与
+故障处理逻辑，**不能**作为实机通过的证据。接入自主规划前，请先在空旷场地
+实测确认里程计轴向、速度指令正负号与停稳阈值。
 
 ## 本地回归测试
 

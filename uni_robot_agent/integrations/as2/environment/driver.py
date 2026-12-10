@@ -1,7 +1,8 @@
 """Native AS2 base and camera contracts."""
 
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from threading import Event
+from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
@@ -27,17 +28,43 @@ class SimulatedFrame:
     simulation_time_s: float
 
 
-class AS2RobotDriver(Protocol):
-    """The adapter serializes commands and owns control pacing and cancellation.
+@dataclass(frozen=True)
+class MeasuredBaseSnapshot:
+    measurement: BaseMeasurement
+    received_at: float
+    metadata: dict[str, Any]
 
-    A velocity update must return promptly. Stop reports measured stationarity.
-    """
+
+@dataclass(frozen=True)
+class OdometryCutoff:
+    """The time of a host event on the clocks used to check odometry."""
+
+    monotonic_at: float
+    unix_at: float
+
+
+class AS2RobotDriver(Protocol):
+    """A base with measured odometry and an independent stop."""
 
     def measured_state(self) -> BaseMeasurement: ...
-    def step_velocity(self, vx: float, vy: float, yaw_rate: float, dt: float) -> None: ...
     def stop(self) -> bool: ...
-    def capture_rgb(self) -> np.ndarray: ...
     def close(self) -> None: ...
+
+
+class SimulatedAS2Driver(AS2RobotDriver, Protocol):
+    def step_velocity(self, vx: float, vy: float, yaw_rate: float, dt: float) -> None: ...
+    def capture_rgb(self) -> np.ndarray: ...
+
+
+@runtime_checkable
+class PhysicalAS2Driver(AS2RobotDriver, Protocol):
+    """Observations and stop can overlap a bounded velocity request's ACK wait."""
+
+    @property
+    def last_stop_diagnostics(self) -> dict[str, Any]: ...
+    def measured_snapshot(self, *, after: OdometryCutoff | None = None) -> MeasuredBaseSnapshot: ...
+    def preflight_motion(self) -> dict[str, Any]: ...
+    def move_velocity(self, vx: float, vy: float, yaw_rate: float, *, deadline: float, cancellation: Event) -> None: ...
 
 
 @runtime_checkable
