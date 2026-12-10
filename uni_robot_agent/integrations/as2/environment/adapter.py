@@ -19,7 +19,7 @@ from uni_robot_agent.services.environment.device_contracts import (
 )
 from uni_robot_agent.services.environment.snapshots import CameraFrame, CapturedObservation
 
-from .mock_robot import AS2RobotDriver, BaseMeasurement, MockAS2Driver
+from .driver import AS2RobotDriver, BaseMeasurement, SimulatedFrame, SynchronizedSimulatedCamera
 
 BASE = "base"
 FRONT = "front"
@@ -50,8 +50,8 @@ class AS2Adapter:
 
     def __init__(self, driver: AS2RobotDriver, *, episode_id: str, physical_hardware: bool = False,
                  continuous_motion: bool = False) -> None:
-        if continuous_motion and (physical_hardware or not isinstance(driver, MockAS2Driver)):
-            raise ValueError("AS2 velocity leases require the Mock driver")
+        if continuous_motion and (physical_hardware or not getattr(driver, "supports_velocity_leases", False)):
+            raise ValueError("AS2 velocity leases require a supported simulation driver")
         self.driver = driver
         self.episode_id = episode_id
         capabilities = ["body_velocity", "hold"]
@@ -70,7 +70,8 @@ class AS2Adapter:
                 },
             )],
             cameras=[CameraDescription(name=FRONT, has_depth=False, has_calibration=False)],
-            metadata={"finish_statuses": list(FINISH_STATUSES), "physical_hardware": physical_hardware},
+            metadata={"finish_statuses": list(FINISH_STATUSES), "physical_hardware": physical_hardware,
+                      **({"simulator": driver.simulator} if hasattr(driver, "simulator") else {})},
         )
         # Guard individual driver calls, never the pacing wait between control ticks.
         self._lock = RLock()
@@ -83,11 +84,12 @@ class AS2Adapter:
         self._lease_error: str | None = None
         self._lease_worker: Thread | None = None
         if continuous_motion:
-            self._lease_worker = Thread(target=self._drive_velocity_lease, name="as2-mock-velocity", daemon=True)
+            self._lease_worker = Thread(target=self._drive_velocity_lease, name="as2-sim-velocity", daemon=True)
             self._lease_worker.start()
 
-    def _read_current_state(self, *, ended: bool = False) -> DeviceState:
-        base = {**asdict(self.driver.measured_state()), "steps": self._steps}
+    def _read_current_state(self, *, ended: bool = False, observation: SimulatedFrame | None = None) -> DeviceState:
+        measurement = self.driver.measured_state() if observation is None else observation.measurement
+        base = {**asdict(measurement), "steps": self._steps}
         if self._lease_worker is not None:
             base["velocity_lease_active"] = self._lease is not None
             if self._lease_error is not None:
@@ -96,8 +98,9 @@ class AS2Adapter:
             devices={BASE: base},
             state_version=self._state_version,
             completed_commands=self._completed_commands,
-            measured_at=time(),
+            measured_at=time() if observation is None else observation.received_at,
             ended=ended,
+            metadata={} if observation is None else {"simulation_time_s": observation.simulation_time_s},
         )
 
     def read_state(self) -> DeviceState:
@@ -117,14 +120,14 @@ class AS2Adapter:
         if self._closed or self._terminal_state is not None:
             raise RequestRejected("The AS2 episode has ended")
         if command.device != BASE or self._lease_worker is None:
-            raise RequestRejected("AS2 velocity leases require the enabled Mock base")
+            raise RequestRejected("AS2 velocity leases require an enabled simulated base")
         if self._lease_error is not None:
             raise RequestRejected(self._lease_error)
         if not (
             command.forward_m_s <= MAX_VX and abs(command.yaw_rate_rad_s) <= MAX_YAW_RATE
             and CONTROL_DT_S <= command.lease_s <= MAX_LEASE_S
         ):
-            raise RequestRejected("Velocity lease exceeds the declared AS2 Mock limits")
+            raise RequestRejected("Velocity lease exceeds the declared AS2 limits")
 
     def _validated_velocity(self, command: DeviceCommand) -> tuple[float, float, float]:
         if self._closed or self._terminal_state is not None:
@@ -175,6 +178,13 @@ class AS2Adapter:
             self._state_version += 1
         return confirmed and after.stopped
 
+    def _stop_from_lease_worker(self) -> None:
+        try:
+            if not self._stop():
+                self._lease_error = self._lease_error or "AS2 simulated base stop was not confirmed"
+        except Exception as error:
+            self._lease_error = self._lease_error or f"AS2 simulated base stop failed: {error}"
+
     def _drive_velocity_lease(self) -> None:
         next_tick = 0.0
         with self._lease_condition:
@@ -185,7 +195,7 @@ class AS2Adapter:
                     continue
                 now = monotonic()
                 if now >= lease.expires_at:
-                    self._stop()
+                    self._stop_from_lease_worker()
                     continue
                 wake_at = min(next_tick, lease.expires_at)
                 if now < wake_at:
@@ -197,8 +207,8 @@ class AS2Adapter:
                 try:
                     self._advance((lease.forward_m_s, 0.0, lease.yaw_rate_rad_s if turning else 0.0), dt)
                 except Exception as error:
-                    self._lease_error = f"AS2 Mock velocity controller failed: {error}"
-                    self._stop()
+                    self._lease_error = f"AS2 simulated velocity controller failed: {error}"
+                    self._stop_from_lease_worker()
                 next_tick = now + dt
 
     def _advance(self, velocity: tuple[float, float, float], dt: float) -> None:
@@ -289,8 +299,13 @@ class AS2Adapter:
         with self._lock:
             if self._closed:
                 raise RequestRejected("The AS2 episode is closed")
-            state = self.read_state()
-            frame = CameraFrame(rgb=self.driver.capture_rgb())
+            if self._terminal_state is None and isinstance(self.driver, SynchronizedSimulatedCamera):
+                observation = self.driver.capture_frame()
+                state = self._read_current_state(observation=observation)
+                frame = CameraFrame(rgb=observation.rgb)
+            else:
+                state = self.read_state()
+                frame = CameraFrame(rgb=self.driver.capture_rgb())
         return CapturedObservation(
             episode_id=self.episode_id, state_version=state.state_version, captured_at=state.measured_at,
             state=state.model_dump(mode="json"), cameras={FRONT: frame}, terminated=state.ended,

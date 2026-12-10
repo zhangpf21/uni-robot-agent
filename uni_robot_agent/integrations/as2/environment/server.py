@@ -1,4 +1,4 @@
-"""Serve one AS2 mock or read-only Unitree episode through the device protocol."""
+"""Serve one simulated or read-only physical AS2 episode through the device protocol."""
 
 import argparse
 from contextlib import ExitStack
@@ -12,23 +12,26 @@ if TYPE_CHECKING:
     from uni_robot_agent.services.environment.service import EnvironmentService
 
     from .adapter import AS2Adapter
-    from .mock_robot import AS2RobotDriver
+    from .driver import AS2RobotDriver
     from .odometry import OdometryConvention
     from .readonly import ReadOnlyAS2Adapter
 
 
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
-    result.add_argument("--backend", choices=("mock", "unitree"), default="mock")
+    result.add_argument("--backend", choices=("mock", "mujoco", "unitree"), default="mock")
     result.add_argument("--host", default="127.0.0.1")
     result.add_argument("--port", type=int, default=18795)
     result.add_argument("--run-id", required=True)
     result.add_argument("--robot-id", required=True)
     result.add_argument("--task", required=True)
     result.add_argument("--output-dir", type=Path, required=True)
+    result.add_argument("--continuous-motion", action="store_true", help="Enable bounded forward velocity leases in simulation")
     mock = result.add_argument_group("Mock backend")
-    mock.add_argument("--continuous-motion", action="store_true", help="Enable bounded forward velocity leases")
     mock.add_argument("--mock-start-yaw", type=float, help="Set the initial Mock heading in radians")
+    mujoco = result.add_argument_group("MuJoCo web backend")
+    mujoco.add_argument("--mujoco-web-url", help="Local unitree-mujoco-web development server URL")
+    mujoco.add_argument("--mujoco-policy-pack", type=Path, help="Individual AS2 NORMAL_WALK policy ZIP")
     unitree = result.add_argument_group("Read-only Unitree backend")
     unitree.add_argument("--network-interface", help="Robot-facing Ethernet interface")
     unitree.add_argument("--dds-domain", type=int, default=0)
@@ -44,7 +47,7 @@ def create_service(
     driver: "AS2RobotDriver", *, run_id: str, robot_id: str, task: str, output_dir: Path,
     physical_hardware: bool = False, continuous_motion: bool = False,
 ) -> "EnvironmentService":
-    """Prepare the existing control-capable mock episode."""
+    """Prepare a control-capable AS2 episode."""
     from .adapter import AS2Adapter
 
     adapter = AS2Adapter(driver, episode_id=run_id, physical_hardware=physical_hardware,
@@ -110,10 +113,16 @@ def main() -> None:
         cli.error("--run-id, --robot-id and --task must not be blank")
     if args.mock_start_yaw is not None and not -pi <= args.mock_start_yaw <= pi:
         cli.error("--mock-start-yaw must be in [-pi, pi] radians")
+    if args.backend != "mock" and args.mock_start_yaw is not None:
+        cli.error("--mock-start-yaw requires the mock backend")
+    if args.backend == "mujoco" and not (args.mujoco_web_url and args.mujoco_policy_pack):
+        cli.error("--backend mujoco requires --mujoco-web-url and --mujoco-policy-pack")
+    if args.backend != "mujoco" and (args.mujoco_web_url or args.mujoco_policy_pack):
+        cli.error("MuJoCo URL and policy options require --backend mujoco")
     convention = None
     if args.backend == "unitree":
-        if args.continuous_motion or args.mock_start_yaw is not None:
-            cli.error("--continuous-motion and --mock-start-yaw require the mock backend")
+        if args.continuous_motion:
+            cli.error("--continuous-motion requires a simulation backend")
         from .odometry import OdometryConvention
 
         if not (args.network_interface and args.network_interface.strip() and args.odometry_convention):
@@ -139,7 +148,13 @@ def main() -> None:
     if convention is not None:
         config["resolved_odometry_convention"] = convention.model_dump(mode="json")
     (output / "config.json").write_text(json.dumps(config, default=str, indent=2) + "\n", encoding="utf-8")
-    if convention is None:
+    if args.backend == "mujoco":
+        from .mujoco_web import MuJoCoWebAS2Driver
+
+        driver = MuJoCoWebAS2Driver(url=args.mujoco_web_url, policy_pack=args.mujoco_policy_pack.expanduser())
+        service = create_service(driver, run_id=args.run_id, robot_id=args.robot_id, task=args.task,
+                                 output_dir=output, continuous_motion=args.continuous_motion)
+    elif args.backend == "mock":
         from .mock_robot import MockAS2Driver
 
         service = create_service(MockAS2Driver(initial_yaw_rad=args.mock_start_yaw or 0.0), run_id=args.run_id,

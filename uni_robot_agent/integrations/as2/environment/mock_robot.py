@@ -1,38 +1,13 @@
 """Driver boundary and a planar AS2 mock with a rendered front camera."""
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 import math
-from typing import Protocol
 
 import numpy as np
 from PIL import Image, ImageDraw
 
-
-@dataclass(frozen=True)
-class BaseMeasurement:
-    """Odometry pose and measured body-frame velocity, in metres and radians."""
-
-    x: float = 0.0
-    y: float = 0.0
-    yaw: float = 0.0
-    vx: float = 0.0
-    vy: float = 0.0
-    yaw_rate: float = 0.0
-    stopped: bool = True
-
-
-class AS2RobotDriver(Protocol):
-    """The adapter serializes calls and owns control pacing and cancellation.
-
-    Each velocity update must return promptly. Stop is idempotent and reports
-    whether the driver confirmed a stationary base from measured feedback.
-    """
-
-    def measured_state(self) -> BaseMeasurement: ...
-    def step_velocity(self, vx: float, vy: float, yaw_rate: float, dt: float) -> None: ...
-    def stop(self) -> bool: ...
-    def capture_rgb(self) -> np.ndarray: ...
-    def close(self) -> None: ...
+from .driver import AS2RobotDriver as AS2RobotDriver
+from .driver import BaseMeasurement as BaseMeasurement
 
 
 ROOM_X = (-2.0, 5.0)
@@ -44,6 +19,9 @@ LANDMARKS = (
 
 
 class MockAS2Driver:
+    supports_velocity_leases = True
+    simulator = "mock"
+
     def __init__(self, *, initial_yaw_rad: float = 0.0) -> None:
         self._state = BaseMeasurement(yaw=math.remainder(initial_yaw_rad, math.tau))
 

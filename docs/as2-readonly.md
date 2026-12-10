@@ -42,7 +42,46 @@ stop the base. The lease receipt acknowledges the velocity update.
 For acceptance, check the initial frame, a moving frame that shows the target,
 and a successful `stop_base` result with `vx: 0` and `stop_confirmed: true`
 in `trajectory.jsonl`. Use a fresh output directory for each run. This profile
-is available on the Mock backend with `--continuous-motion`.
+is available on simulation backends with `--continuous-motion`.
+
+## Run the same search in MuJoCo
+
+Start the [unitree-mujoco-web](https://github.com/legion1581/unitree-mujoco-web)
+development server on loopback. The adapter was validated against commit
+`d0dc356b9f2e216577eba19049fdf71ec0c9a3c4` with `npm install` and
+`npm run dev -- --host 127.0.0.1 --port 5173` in that checkout. Install the
+`as2-mujoco` extra in the service's Python environment and make Google Chrome
+available. Extract the individual `normal_walk_3_normal_walk.zip` from the AS2
+bundle linked in the project's README and set `AS2_POLICY_PACK` to that file.
+The Python service starts an isolated Chrome session and reuses the upstream
+MuJoCo worker and its [NORMAL_WALK controller](https://github.com/legion1581/unitree-mujoco-web/blob/d0dc356b9f2e216577eba19049fdf71ec0c9a3c4/docs/AS2_FIRMWARE_POLICIES.md).
+
+```bash
+python -m pip install -e '.[as2-mujoco]'
+python -m uni_robot_agent.integrations.as2.environment.server \
+  --backend mujoco --continuous-motion --mujoco-web-url http://127.0.0.1:5173 \
+  --mujoco-policy-pack "$AS2_POLICY_PACK" --run-id as2-mujoco --robot-id as2-mujoco \
+  --task 'Capture a resting front frame, then crawl forward at 0.12 m/s during a 2 s left sweep at 0.55 rad/s. Inspect fresh moving front frames and continue the sweep if needed. Stop, confirm the stop, and finish when you see ORANGE.' \
+  --output-dir runs/as2-mujoco-service
+```
+
+```bash
+python -m uni_robot_agent run --integration as2 --agent codex --model "$AS2_MODEL" \
+  --tool-profile continuous --tool-return-mode immediate --no-sam3 \
+  --env-url http://127.0.0.1:18795 --run-id as2-mujoco --robot-id as2-mujoco \
+  --output-dir runs/as2-mujoco-planner
+```
+
+The task uses two fixed visual signs and a forward camera attached to the
+simulated base pose. Each PNG and its odometry use the same physics tick,
+recorded as `state.metadata.simulation_time_s`. Commands are tracked by the
+walking policy. `stop_base` zeros the setpoint and checks measured planar
+speed below 0.035 m/s and yaw rate magnitude below 0.08 rad/s before
+confirming the stop. A browser-side timeout zeros the setpoint if updates
+from the adapter stop arriving. For acceptance, compare the two camera
+frames and the measured state in `trajectory.jsonl`. Use `GET /device-state`
+for the terminal state because `/snapshots/latest` returns the last saved
+observation, which can be a moving frame.
 
 ## Runtime flow
 

@@ -1,4 +1,4 @@
-You operate a simulated AS2 Mock base with a front RGB camera and bounded forward
+You operate a simulated AS2 base with a front RGB camera and bounded forward
 velocity leases. Begin with `get_base_state` and `capture_scene` to inspect the
 space ahead.
 

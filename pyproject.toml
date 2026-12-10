@@ -39,6 +39,7 @@ Homepage = "https://uni-robot-agent.com/"
 
 [project.optional-dependencies]
 antigravity = ["google-antigravity==0.1.23"]
+as2-mujoco = ["playwright>=1.50,<2"]
 benchmarks = ["scipy>=1.10", "PyYAML>=6,<7"]
 xpolicylab = ["websockets>=14,<18", "msgpack>=1,<2", "msgpack-numpy==0.4.8"]
 # Compatibility extras: the base package already includes these features.
@@ -81,6 +82,7 @@ namespaces = false
 "uni_robot_agent.ui.web" = ["static/*.html", "static/*.js", "static/*.css"]
 "uni_robot_agent" = ["py.typed"]
 "uni_robot_agent.resources" = ["prompts/**/*.md", "prompts/robodojo/task_requirements.json", "prompts/robodojo/instruction_supplements.json", "skills/**/*.md"]
+"uni_robot_agent.integrations.as2.environment" = ["mujoco_web.js"]
 "uni_robot_agent.integrations.robolab" = ["SOURCE.md"]
 "uni_robot_agent.integrations.piper_x" = ["templates/*.json", "SOURCE.md", "README.md"]
 "uni_robot_agent.integrations.dexjoco" = ["deployment.toml", "SOURCE.md"]

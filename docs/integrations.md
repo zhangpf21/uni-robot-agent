@@ -22,7 +22,7 @@ checkpoints remain separate.
 | `behavior` | Experimental R1Pro wheeled mobile manipulation through Hybrid | [BEHAVIOR runtime/assets and OpenPI actor](behavior.md) |
 | `isaaclab_arena` | Experimental G1 humanoid loco-manipulation through Hybrid | [Arena runtime/assets and GR00T actor](isaaclab_arena.md) |
 | `navila` | Experimental Go2 quadruped navigation through Hybrid | [NaVILA-Bench runtime/scenes and NaVILA actor bridge](navila.md) |
-| `as2` | Planar navigation and continuous visual search in Mock, read-only AS2 telemetry on Unitree | AS2 service and Ubuntu bring-up · [English](as2-readonly.md) · [简体中文](as2-readonly.zh-CN.md) |
+| `as2` | Continuous visual search in Mock and MuJoCo, read-only AS2 telemetry on Unitree | AS2 service and Ubuntu bring-up · [English](as2-readonly.md) · [简体中文](as2-readonly.zh-CN.md) |
 
 Each integration composes its supported tools. RoboDojo, RoboUse and RoboLab
 provide Direct and Hybrid profiles; Hybrid requires an admitted controller and

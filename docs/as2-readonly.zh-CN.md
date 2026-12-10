@@ -40,7 +40,42 @@ python -m uni_robot_agent run --integration as2 --agent codex --model "$AS2_MODE
 
 验收时对照初始画面、找到目标时的移动帧，以及 `trajectory.jsonl` 中
 `stop_base` 返回的 `vx: 0` 和 `stop_confirmed: true`。每次使用新的输出目录。
-这个配置只在启用了 `--continuous-motion` 的 Mock 后端上可用。
+这个配置在启用了 `--continuous-motion` 的仿真后端上可用。
+
+## 在 MuJoCo 中运行同一个搜索任务
+
+先在本机回环地址启动 [unitree-mujoco-web](https://github.com/legion1581/unitree-mujoco-web)
+开发服务。适配器在提交 `d0dc356b9f2e216577eba19049fdf71ec0c9a3c4` 上通过验证。
+在该检出目录运行 `npm install` 和 `npm run dev -- --host 127.0.0.1 --port 5173`。
+在服务的 Python 环境安装 `as2-mujoco` 扩展，并安装 Google Chrome。将项目
+README 所链接的 AS2 策略包里的 `normal_walk_3_normal_walk.zip` 单独提取，
+把 `AS2_POLICY_PACK` 设为这个文件的路径。Python 服务会启动独立的 Chrome
+会话，复用上游 MuJoCo 运行器和
+[NORMAL_WALK 步态控制器](https://github.com/legion1581/unitree-mujoco-web/blob/d0dc356b9f2e216577eba19049fdf71ec0c9a3c4/docs/AS2_FIRMWARE_POLICIES.md)。
+
+```bash
+python -m pip install -e '.[as2-mujoco]'
+python -m uni_robot_agent.integrations.as2.environment.server \
+  --backend mujoco --continuous-motion --mujoco-web-url http://127.0.0.1:5173 \
+  --mujoco-policy-pack "$AS2_POLICY_PACK" --run-id as2-mujoco --robot-id as2-mujoco \
+  --task 'Capture a resting front frame, then crawl forward at 0.12 m/s during a 2 s left sweep at 0.55 rad/s. Inspect fresh moving front frames and continue the sweep if needed. Stop, confirm the stop, and finish when you see ORANGE.' \
+  --output-dir runs/as2-mujoco-service
+```
+
+```bash
+python -m uni_robot_agent run --integration as2 --agent codex --model "$AS2_MODEL" \
+  --tool-profile continuous --tool-return-mode immediate --no-sam3 \
+  --env-url http://127.0.0.1:18795 --run-id as2-mujoco --robot-id as2-mujoco \
+  --output-dir runs/as2-mujoco-planner
+```
+
+场景有两块固定的视觉标志牌，以及一个随仿真机身运动的前摄。每张 PNG 和
+里程计取自同一个物理仿真时刻，记录在 `state.metadata.simulation_time_s`。
+步态控制器跟踪上层给的速度指令。`stop_base` 清零目标速度后，会在实测
+平面速度低于 0.035 m/s、偏航角速度绝对值低于 0.08 rad/s 时确认停车。
+浏览器端在收不到速度更新时也会自动把目标速度清零。验收时对照两张
+前摄图和 `trajectory.jsonl` 中的实测状态。用 `GET /device-state` 获取终态，
+`/snapshots/latest` 返回上次保存的观测，可能仍是移动中的一帧。
 
 ## 完整运行流程
 

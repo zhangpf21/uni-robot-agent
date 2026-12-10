@@ -14,7 +14,7 @@ def validate_episode(session: PreparedEpisodeSession) -> None:
     if session.args.tool_profile == "continuous" and (
         info.environment.metadata.get("physical_hardware") is not False or BASE_VELOCITY_LEASE not in info.capabilities
     ):
-        raise ValueError("The continuous AS2 profile requires a Mock service started with --continuous-motion")
+        raise ValueError("The continuous AS2 profile requires a simulation service started with --continuous-motion")
     robot_id = session.args.robot_id
     if robot_id is not None and info.metadata.get("robot_id") != robot_id:
         raise ValueError("AS2 environment robot_id does not match --robot-id")
